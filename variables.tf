@@ -47,17 +47,6 @@ variable "litellm_master_key" {
   sensitive   = true
 }
 
-variable "litellm_master_key_secret_arn" {
-  description = "ARN of an existing Secrets Manager secret holding the LiteLLM master key as a plain string. Leave litellm_master_key empty when using this input."
-  type        = string
-  default     = null
-
-  validation {
-    condition     = var.litellm_master_key_secret_arn == null || var.litellm_master_key == ""
-    error_message = "Set either litellm_master_key_secret_arn or litellm_master_key, not both."
-  }
-}
-
 variable "litellm_license" {
   description = <<-EOT
     LiteLLM enterprise license string. When set, the stack creates a
@@ -84,17 +73,6 @@ variable "ui_password" {
   sensitive   = true
 }
 
-variable "ui_password_secret_arn" {
-  description = "ARN of an existing Secrets Manager secret holding the UI password as a plain string. Leave ui_password empty when using this input."
-  type        = string
-  default     = null
-
-  validation {
-    condition     = var.ui_password_secret_arn == null || var.ui_password == ""
-    error_message = "Set either ui_password_secret_arn or ui_password, not both."
-  }
-}
-
 # ---------- Networking ----------
 #
 # Two modes:
@@ -103,8 +81,7 @@ variable "ui_password_secret_arn" {
 #      and private subnets per AZ, an internet gateway, a NAT gateway, and
 #      the route tables wiring them together. `vpc_cidr` + `azs` drive it.
 #   2. Bring-your-own (`vpc_id` set): the stack creates no networking and
-#      places the ALB in `public_subnet_ids` (or `private_subnet_ids` for private
-#      ingress) and every task, plus the Aurora
+#      places the ALB in `public_subnet_ids` and every task, plus the Aurora
 #      and ElastiCache subnet groups, in `private_subnet_ids`. `vpc_cidr` and
 #      `azs` are then unused.
 
@@ -112,8 +89,7 @@ variable "vpc_id" {
   description = <<-EOT
     Existing VPC to deploy into. Leave empty ("") to have the module create
     its own VPC, subnets, NAT gateway, and route tables. When set,
-    `private_subnet_ids` is required, as is `public_subnet_ids` for public
-    ingress, and no
+    `public_subnet_ids` and `private_subnet_ids` are required and no
     networking is created: the private subnets must already have egress
     (NAT gateway or equivalent) so tasks can reach LLM providers, ECR/GHCR,
     and Secrets Manager.
@@ -123,27 +99,15 @@ variable "vpc_id" {
 }
 
 variable "public_subnet_ids" {
-  description = "Existing public subnets for the public ALB, in at least 2 AZs. Required when `vpc_id` is set and private_ingress is false."
+  description = "Existing public subnets for the ALB, in at least 2 AZs. Required when `vpc_id` is set, ignored otherwise."
   type        = list(string)
   default     = []
 }
 
 variable "private_subnet_ids" {
-  description = "Existing private subnets for the ECS tasks, Aurora, ElastiCache, and internal ALB. Required when `vpc_id` is set, ignored otherwise."
+  description = "Existing private subnets for the ECS tasks, Aurora, and ElastiCache. Required when `vpc_id` is set, ignored otherwise."
   type        = list(string)
   default     = []
-}
-
-variable "permissions_boundary" {
-  description = "ARN of an existing IAM permissions boundary policy to attach to every role created by the module."
-  type        = string
-  default     = null
-}
-
-variable "private_ingress" {
-  description = "Use an internal ALB in private subnets instead of the public ALB."
-  type        = bool
-  default     = false
 }
 
 variable "additional_task_security_group_ids" {
@@ -169,36 +133,40 @@ variable "azs" {
   default     = []
 }
 
-# ---------- Image ----------
+# ---------- Component images ----------
 #
-variable "image_registry" {
-  description = "Registry path prefix used to compose the LiteLLM image URI as `<image_registry>/litellm:<image_tag>`. `image` bypasses this entirely when set."
+# Defaults pin the four componentized images at the same release tag on
+# GHCR. Override on a per-component basis in tfvars when bumping; bump them
+# together when bumping the LiteLLM release.
+
+variable "gateway_image" {
+  description = "Container image for the gateway (data plane, port 4000). Tag must match a tag actually published to GHCR — the split images use the `v`-prefixed semver convention."
   type        = string
-  default     = "ghcr.io/berriai"
+  default     = "ghcr.io/berriai/litellm-gateway:v1.108.29"
 }
 
-variable "image_tag" {
-  description = "Tag of the LiteLLM image when composed from `image_registry`. A published module version ships with this stamped to its own release tag, which matches the `v`-prefixed tag published to GHCR for the same LiteLLM release. Set it to pin a different LiteLLM release. When sourcing the module from a git ref of the monorepo it has no default and must be set. Tags older than the one a module version ships with have no component entrypoint and only run the monolithic proxy."
+variable "backend_image" {
+  description = "Container image for the backend (management API, port 4001)."
   type        = string
-  default     = "v1.113.0"
-  nullable    = false
-
-  validation {
-    condition     = var.image_tag != "" || var.image != ""
-    error_message = "image_tag is empty. Published module versions (registry.terraform.io/modules/BerriAI/litellm) ship with it stamped to their own release. A git ref of the monorepo has no published images of its own, so set image_tag to a published LiteLLM release tag or set image to a full URI."
-  }
+  default     = "ghcr.io/berriai/litellm-backend:v1.108.29"
 }
 
-variable "image" {
+variable "ui_image" {
+  description = "Container image for the UI (nginx static export, port 3000)."
+  type        = string
+  default     = "ghcr.io/berriai/litellm-ui:v1.108.29"
+}
+
+variable "migrations_image" {
   description = <<-EOT
-    Full URI of the one LiteLLM image every task runs. Its entrypoint picks
-    the process from the first argument (`gateway`, `backend`, `ui`,
-    `migrations`, `metrics`, `collector`), so the gateway, backend, UI and
-    migration task definitions and the sidecars all pull this URI. Empty
-    (default) composes from `image_registry` + `image_tag`.
+    Container image for the one-off prisma migration task. Built from
+    `migrations/Dockerfile` — slim image whose ENTRYPOINT runs
+    `python3 /app/run.py` (assembles DATABASE_URL from DATABASE_* env vars
+    via DatabaseURLSettings, then runs `prisma migrate deploy`). Should track
+    the same release tag as gateway/backend/ui.
   EOT
   type        = string
-  default     = ""
+  default     = "ghcr.io/berriai/litellm-migrations:v1.108.29"
 }
 
 # ---------- Service sizing ----------
@@ -307,7 +275,7 @@ variable "ui_desired_count" {
 }
 
 # ---------- Autoscaling ----------
-# Defaults mirror litellm/deploy/helm/litellm/values.yaml HPAs. The "*_desired_count" vars
+# Defaults mirror helm/litellm/values.yaml HPAs. The "*_desired_count" vars
 # above seed the initial task count; once autoscaling is enabled, the service's
 # desired_count is left to Application Auto Scaling (ecs.tf ignores future
 # changes to it).
@@ -485,14 +453,8 @@ variable "db_master_username" {
   default     = "postgres"
 }
 
-variable "db_manage_master_password" {
-  description = "Have Aurora generate and manage its master password in Secrets Manager without passing it through Terraform."
-  type        = bool
-  default     = false
-}
-
 variable "db_username" {
-  description = "IAM-authed Postgres user the proxy connects as. Must be CREATEd in the cluster and granted the rds_iam role — see litellm/deploy/terraform/litellm/aws/README.md."
+  description = "IAM-authed Postgres user the proxy connects as. Must be CREATEd in the cluster and granted the rds_iam role — see terraform/litellm/aws/README.md."
   type        = string
   default     = "litellm_app"
 }
@@ -644,9 +606,9 @@ variable "proxy_config" {
       proxy_config = {
         model_list = [
           {
-            model_name = "gpt-6.1-sol"
+            model_name = "gpt-4o"
             litellm_params = {
-              model   = "openai/gpt-6.1-sol"
+              model   = "openai/gpt-4o"
               api_key = "os.environ/OPENAI_API_KEY"
             }
           },
@@ -672,11 +634,13 @@ variable "gateway_metrics_port" {
   description = <<-EOT
     Serve Prometheus /metrics from a `metrics` sidecar container in the
     gateway task on this port (1-65535, not 4000), so a scrape never runs on
-    an inference worker. The sidecar runs the `metrics` component of `image`
-    and aggregates the workers' PROMETHEUS_MULTIPROC_DIR samples over a task
-    volume. Null (the default) leaves /metrics on the gateway port only. The
-    sidecar port has no virtual-key auth and is not routed through the ALB;
-    open it to your scrapers with gateway_metrics_scrape_cidrs.
+    an inference worker. The sidecar runs the gateway image with
+    `python -m litellm.proxy.prometheus_metrics_server` and aggregates the
+    workers' PROMETHEUS_MULTIPROC_DIR samples over a task volume. Null (the
+    default) leaves /metrics on the gateway port only. The sidecar port has
+    no virtual-key auth and is not routed through the ALB; open it to your
+    scrapers with gateway_metrics_scrape_cidrs. Needs gateway_image v1.101.0
+    or newer.
   EOT
   type        = number
   default     = null
@@ -756,12 +720,6 @@ variable "otel_environment_name" {
   default     = ""
 }
 
-variable "turn_off_message_logging" {
-  description = "Set litellm_settings.turn_off_message_logging in the proxy configuration to redact prompts and responses from LiteLLM message logging."
-  type        = bool
-  default     = false
-}
-
 variable "otel_capture_message_content" {
   description = <<-EOT
     Value for OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT. Default
@@ -791,7 +749,13 @@ variable "otel_headers_secret_arn" {
 
 # ---------- Enterprise billing metrics ----------
 #
-# License-gated request metering. The client secret is stored in Secrets Manager.
+# License-gated request metering. Opt-in and gated entirely on
+# billing_metrics_endpoint: leave it empty (the default) and nothing
+# metering-related lands in the container env. Set it and gateway + backend
+# export billable-request counts over OTLP/HTTP, authenticating to the
+# collector with an mTLS client cert. The proxy accepts the cert, key, and CA
+# as either a file path or literal PEM content, so on Fargate they are
+# injected straight from Secrets Manager as env vars and no volume is needed.
 
 variable "billing_metrics_endpoint" {
   description = <<-EOT
@@ -805,40 +769,50 @@ variable "billing_metrics_endpoint" {
   default     = ""
 }
 
-variable "billing_metrics_client_id" {
+variable "billing_metrics_client_cert_pem" {
   description = <<-EOT
-    Cognito OAuth2 client ID exposed to the gateway and backend as
-    LITELLM_BILLING_METRICS_CLIENT_ID. Required when billing_metrics_endpoint
-    is set.
-  EOT
-  type        = string
-  default     = ""
-}
-
-variable "billing_metrics_client_secret" {
-  description = <<-EOT
-    Cognito OAuth2 client secret stored in Secrets Manager and exposed to
-    the gateway and backend as LITELLM_BILLING_METRICS_CLIENT_SECRET.
-    Required when billing_metrics_endpoint is set.
+    PEM content of the mTLS client certificate issued for this deployment.
+    When billing_metrics_endpoint is set, the stack stores this in a
+    `<tenant>-litellm-<env>-billing-metrics-client-cert` Secrets Manager
+    entry, grants the task-execution role GetSecretValue on it, and exposes
+    it to gateway + backend as LITELLM_BILLING_METRICS_CLIENT_CERT. Required
+    whenever metering is enabled.
   EOT
   type        = string
   default     = ""
   sensitive   = true
 }
 
-variable "billing_metrics_token_url" {
+variable "billing_metrics_client_key_pem" {
   description = <<-EOT
-    Cognito OAuth2 client-credentials token endpoint exposed to gateway and
-    backend as LITELLM_BILLING_METRICS_TOKEN_URL.
+    PEM content of the private key matching
+    billing_metrics_client_cert_pem. Stored in a
+    `<tenant>-litellm-<env>-billing-metrics-client-key` Secrets Manager
+    entry and exposed as LITELLM_BILLING_METRICS_CLIENT_KEY. Required
+    whenever metering is enabled.
   EOT
   type        = string
-  default     = "https://litellm-prod.auth.us-west-1.amazoncognito.com/oauth2/token"
+  default     = ""
+  sensitive   = true
+}
+
+variable "billing_metrics_ca_cert_pem" {
+  description = <<-EOT
+    PEM content of the CA bundle used to verify the metering collector.
+    Only needed for private or test collectors whose CA is not in the
+    system trust store; telemetry.litellm.ai is publicly trusted, so leave
+    this empty for production. When set, it is exposed as
+    LITELLM_BILLING_METRICS_CA_CERT.
+  EOT
+  type        = string
+  default     = ""
+  sensitive   = true
 }
 
 # ---------- Collector sidecar ----------
 #
 # Opt-in offload of spend tracking from the gateway's uvicorn workers to a
-# `collector` component sidecar in the same Fargate task (helm's
+# `python -m litellm.proxy.collector` sidecar in the same Fargate task (helm's
 # `gateway.collector`). Fargate awsvpc tasks share one network namespace,
 # so the sidecar listens on loopback TCP. Disabled (the default) adds nothing
 # to the task definition.
