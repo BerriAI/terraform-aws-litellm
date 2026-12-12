@@ -180,7 +180,7 @@ variable "image_registry" {
 variable "image_tag" {
   description = "Tag of the LiteLLM image when composed from `image_registry`. A published module version ships with this stamped to its own release tag, which matches the `v`-prefixed tag published to GHCR for the same LiteLLM release. Set it to pin a different LiteLLM release. When sourcing the module from a git ref of the monorepo it has no default and must be set. Tags older than the one a module version ships with have no component entrypoint and only run the monolithic proxy."
   type        = string
-  default     = "v1.113.2"
+  default     = "v1.114.0-rc.3"
   nullable    = false
 
   validation {
